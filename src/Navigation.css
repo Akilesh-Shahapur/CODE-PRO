@@ -1,0 +1,39 @@
+.main-navigation {
+  display: flex;
+  position: relative;
+  align-items: center;
+  gap: 35px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid #333;
+  width: fit-content;
+}
+
+.nav-item {
+  color: #aaa;
+  font-size: 16px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 10px 5px;
+  transition: color 0.3s ease;
+}
+
+.nav-item:hover,
+.nav-item.active {
+  color: #d4af37;
+}
+
+.nav-indicator {
+  position: absolute;
+  bottom: -1px;
+  left: 0;
+  width: 75px;
+  height: 3px;
+  background: #d4af37;
+  border-radius: 5px;
+  box-shadow: 0 0 10px #d4af37, 0 0 20px rgba(212, 175, 55, 0.5);
+  transition: transform 0.35s ease;
+}
+
+.nav-indicator.slide-right {
+  transform: translateX(110px);
+}

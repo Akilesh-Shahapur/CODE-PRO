@@ -1,0 +1,681 @@
+
+const express = require("express");
+const { GoogleGenAI } = require("@google/genai");
+const cors = require("cors");
+const nodemailer = require("nodemailer");
+const bcrypt = require("bcryptjs");
+require("dotenv").config({ path: "../.env" });
+const db = require("./db.cjs");
+const app = express();
+const genAI = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY
+});
+
+db.getConnection()
+  .then((connection) => {
+    console.log("MySQL connected successfully!");
+    connection.release();
+    return Promise.all([
+      ensureAIChatTable(),
+      ensureSubmissionsTable(),
+      ensureUserActivityTable()
+    ]);
+  })
+  .catch((error) => {
+    console.log("MySQL connection failed:", error.message);
+  });
+
+let userActivityTableReady = false;
+
+async function ensureUserActivityTable() {
+  if (userActivityTableReady) return;
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS user_activity (
+      user_id INT NOT NULL,
+      activity_date DATE NOT NULL,
+      PRIMARY KEY (user_id, activity_date)
+    )
+  `);
+  userActivityTableReady = true;
+}
+
+async function recordUserActivity(userId, dateKey) {
+  const parsedUserId = Number(userId);
+  if (!Number.isInteger(parsedUserId) || parsedUserId <= 0) return false;
+  await ensureUserActivityTable();
+
+  if (typeof dateKey === "string" && /^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
+    await db.execute(
+      "INSERT IGNORE INTO user_activity (user_id, activity_date) VALUES (?, ?)",
+      [parsedUserId, dateKey]
+    );
+  } else {
+    await db.execute(
+      "INSERT IGNORE INTO user_activity (user_id, activity_date) VALUES (?, CURDATE())",
+      [parsedUserId]
+    );
+  }
+  return true;
+}
+
+let submissionsTableReady = false;
+
+async function ensureSubmissionsTable() {
+  if (submissionsTableReady) return;
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS submissions (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      user_id INT NOT NULL,
+      problem_id INT NOT NULL,
+      language VARCHAR(30) NOT NULL,
+      code MEDIUMTEXT,
+      status VARCHAR(30) NOT NULL,
+      submitted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_submissions_user_status (user_id, status),
+      INDEX idx_submissions_user_problem (user_id, problem_id)
+    )
+  `);
+  submissionsTableReady = true;
+}
+
+function outputsMatch(actual, expected) {
+  const clean = (val) =>
+    String(val || "")
+      .trim()
+      .replace(/^["']|["']$/g, "")
+      .toLowerCase()
+      .replace(/\s+/g, "");
+
+  const a = clean(actual);
+  const e = clean(expected);
+  if (!a || !e) return false;
+  if (a === e) return true;
+
+  if (!Number.isNaN(Number(a)) && !Number.isNaN(Number(e)) && Number(a) === Number(e)) {
+    return true;
+  }
+
+  const stripBrackets = (val) =>
+    String(val || "")
+      .trim()
+      .replace(/^\[|\]$/g, "")
+      .replace(/,/g, " ")
+      .toLowerCase()
+      .replace(/\s+/g, " ")
+      .trim();
+
+  return stripBrackets(actual) === stripBrackets(expected);
+}
+
+async function saveAcceptedSubmission({ userId, problemId, language = "python", code = "" }) {
+  const parsedUserId = Number(userId);
+  const parsedProblemId = Number(problemId);
+  if (!Number.isInteger(parsedUserId) || parsedUserId <= 0 || !Number.isInteger(parsedProblemId) || parsedProblemId <= 0) {
+    return false;
+  }
+
+  await ensureSubmissionsTable();
+  const [existing] = await db.execute(
+    "SELECT id FROM submissions WHERE user_id = ? AND problem_id = ? AND status = 'Accepted' AND DATE(submitted_at) = CURDATE() LIMIT 1",
+    [parsedUserId, parsedProblemId]
+  );
+
+  if (existing.length === 0) {
+    await db.execute(
+      `INSERT INTO submissions
+       (user_id, problem_id, language, code, status, submitted_at)
+       VALUES (?, ?, ?, ?, 'Accepted', NOW())`,
+      [parsedUserId, parsedProblemId, language, code]
+    );
+  } else {
+    await db.execute(
+      `UPDATE submissions
+       SET language = ?, code = ?, submitted_at = NOW()
+       WHERE id = ?`,
+      [language, code, existing[0].id]
+    );
+  }
+  await recordUserActivity(parsedUserId);
+  return true;
+}
+
+app.use(cors());
+app.use(express.json());
+// Judge0 language IDs
+const LANGUAGE_IDS = {
+  python: 71,
+  c: 50,
+  cpp: 54
+};
+
+// Execute code using Judge0
+app.post("/run", async (req, res) => {
+  try {
+    const { code, language, stdin = "" } = req.body;
+
+    if (!code || !LANGUAGE_IDS[language]) {
+      return res.status(400).json({
+        message: "Code and a valid language are required"
+      });
+    }
+
+    const response = await fetch(
+      "https://ce.judge0.com/submissions?base64_encoded=false&wait=true",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          source_code: code,
+          language_id: LANGUAGE_IDS[language],
+          stdin
+        })
+      }
+    );
+
+    const result = await response.json();
+
+    if (!response.ok) {
+      return res.status(response.status).json(result);
+    }
+
+    // Save Accepted submission when output matches expected_output
+    if (
+      result.status?.id === 3 &&
+      req.body.user_id &&
+      req.body.problem_id &&
+      outputsMatch(result.stdout, req.body.expected_output)
+    ) {
+      try {
+        await saveAcceptedSubmission({
+          userId: req.body.user_id,
+          problemId: req.body.problem_id,
+          language,
+          code
+        });
+      } catch (dbError) {
+        console.error("Submission saving failed:", dbError.message);
+      }
+    }
+
+    res.json(result);
+
+  } catch (error) {
+    console.error("Code execution error:", error);
+
+    res.status(500).json({
+      message: "Code execution failed"
+    });
+  }
+});
+
+// Explicitly save a solved problem for a user (idempotent)
+app.post("/solved", async (req, res) => {
+  try {
+    const { user_id, problem_id, language = "python", code = "" } = req.body;
+    const saved = await saveAcceptedSubmission({
+      userId: user_id,
+      problemId: problem_id,
+      language,
+      code
+    });
+
+    if (!saved) {
+      return res.status(400).json({
+        message: "Valid user_id and problem_id are required"
+      });
+    }
+
+    res.json({ saved: true, problem_id: Number(problem_id) });
+  } catch (error) {
+    console.error("Error saving solved problem:", error.message);
+    res.status(500).json({
+      message: "Failed to save solved problem"
+    });
+  }
+});
+
+// Get saved accepted code for a user and problem (latest per language)
+app.get("/submission/:userId/:problemId", async (req, res) => {
+  try {
+    const userId = Number(req.params.userId);
+    const problemId = Number(req.params.problemId);
+    if (
+      !Number.isInteger(userId) ||
+      userId <= 0 ||
+      !Number.isInteger(problemId) ||
+      problemId <= 0
+    ) {
+      return res.status(400).json({ message: "Valid user ID and problem ID are required" });
+    }
+
+    await ensureSubmissionsTable();
+    const [rows] = await db.execute(
+      `SELECT language, code
+       FROM submissions
+       WHERE user_id = ? AND problem_id = ? AND status = 'Accepted'
+       ORDER BY submitted_at DESC, id DESC`,
+      [userId, problemId]
+    );
+
+    const byLanguage = {};
+    for (const row of rows) {
+      if (row.language && !byLanguage[row.language] && typeof row.code === "string") {
+        byLanguage[row.language] = row.code;
+      }
+    }
+
+    res.json({
+      latestLanguage: rows[0]?.language || null,
+      byLanguage
+    });
+  } catch (error) {
+    console.error("Error fetching saved code:", error.message);
+    res.status(500).json({ message: "Failed to fetch saved code" });
+  }
+});
+
+// Get solved problems for a user
+app.get("/solved/:userId", async (req, res) => {
+  try {
+    const userId = Number(req.params.userId);
+    if (!Number.isInteger(userId) || userId <= 0) {
+      return res.status(400).json({ message: "Valid user ID is required" });
+    }
+
+    await ensureSubmissionsTable();
+    const [rows] = await db.execute(
+      "SELECT DISTINCT problem_id FROM submissions WHERE user_id = ? AND status = 'Accepted'",
+      [userId]
+    );
+
+    res.json(rows.map((row) => Number(row.problem_id)));
+  } catch (error) {
+    console.error("Error fetching solved problems:", error.message);
+    res.status(500).json({
+      message: "Failed to fetch solved problems"
+    });
+  }
+});
+
+// Record an active day for a user (idempotent)
+app.post("/activity", async (req, res) => {
+  try {
+    const { user_id, date } = req.body;
+    const saved = await recordUserActivity(user_id, date);
+    if (!saved) {
+      return res.status(400).json({ message: "Valid user_id is required" });
+    }
+    res.json({ saved: true });
+  } catch (error) {
+    console.error("Error saving active day:", error.message);
+    res.status(500).json({ message: "Failed to save active day" });
+  }
+});
+
+// Get daily accepted submission counts and saved active days for the profile heatmap
+app.get("/solved-activity/:userId", async (req, res) => {
+  try {
+    const userId = Number(req.params.userId);
+    if (!Number.isInteger(userId) || userId <= 0) {
+      return res.status(400).json({ message: "Valid user ID is required" });
+    }
+
+    await Promise.all([ensureSubmissionsTable(), ensureUserActivityTable()]);
+    const [submissionRows] = await db.execute(
+      `SELECT DATE_FORMAT(submitted_at, '%Y-%m-%d') AS day, COUNT(DISTINCT problem_id) AS count
+       FROM submissions
+       WHERE user_id = ? AND status = 'Accepted'
+       GROUP BY day`,
+      [userId]
+    );
+    const [activeRows] = await db.execute(
+      `SELECT DATE_FORMAT(activity_date, '%Y-%m-%d') AS day
+       FROM user_activity
+       WHERE user_id = ?`,
+      [userId]
+    );
+
+    const activity = {};
+    const activeDaySet = new Set();
+
+    for (const row of submissionRows) {
+      if (row.day) {
+        activity[row.day] = Number(row.count);
+        activeDaySet.add(row.day);
+      }
+    }
+    for (const row of activeRows) {
+      if (row.day) activeDaySet.add(row.day);
+    }
+
+    res.json({ activity, activeDays: [...activeDaySet].sort() });
+  } catch (error) {
+    console.error("Error fetching solved activity:", error.message);
+    res.status(500).json({
+      message: "Failed to fetch solved activity"
+    });
+  }
+});
+app.get("/topics", async (req, res) => {
+  try {
+    const [topics] = await db.query("SELECT * FROM topics");
+    res.json(topics);
+  } catch (error) {
+    console.error("Error fetching topics:", error);
+    res.status(500).json({ message: "Failed to fetch topics" });
+  }
+});
+
+const transporter = nodemailer.createTransport({
+  service: "gmail",
+  auth: {
+    user: process.env.EMAIL_USER,
+    pass: process.env.EMAIL_PASS,
+  },
+});
+
+app.get("/", (req, res) => {
+  res.send("Code pro backend is running!");
+});
+
+transporter.verify((error) => {
+  if (error) {
+    console.log("Gmail connection failed:", error.message);
+  } else {
+    console.log("Gmail connected successfully!");
+  }
+});
+
+// Store successfully verified emails temporarily
+const verifiedEmails = new Map();
+
+// Verify OTP API
+app.post("/verify-otp", (req, res) => {
+  const { email, otp } = req.body;
+
+  if (!email || !otp) {
+    return res.status(400).json({
+      message: "Email and OTP are required",
+    });
+  }
+
+  const normalizedEmail = email.trim().toLowerCase();
+  const savedOTP = otpStore.get(normalizedEmail);
+
+  if (!savedOTP) {
+    return res.status(400).json({
+      message: "OTP not found. Please request a new OTP.",
+    });
+  }
+
+  if (Date.now() > savedOTP.expiresAt) {
+    otpStore.delete(normalizedEmail);
+
+    return res.status(400).json({
+      message: "OTP expired. Please request a new OTP.",
+    });
+  }
+
+  if (savedOTP.otp !== String(otp).trim()) {
+    return res.status(400).json({
+      message: "Incorrect OTP. Please try again.",
+    });
+  }
+
+  otpStore.delete(normalizedEmail);
+
+  verifiedEmails.set(
+    normalizedEmail,
+    Date.now() + 10 * 60 * 1000
+  );
+
+  res.json({
+    message: "OTP verified successfully!",
+  });
+});
+
+
+const PORT = 5001;
+const MAX_HISTORY_MESSAGES = 40;
+const AI_SYSTEM_INSTRUCTION = `You are CODE PRO AI, a concise DSA coding assistant.
+- Remember and use earlier messages in this conversation.
+- Give only what the user asked for: clean code, a brief explanation, and complexity only if relevant.
+- Skip filler, greetings, and unnecessary extras.`;
+
+let aiTableReady = false;
+
+async function ensureAIChatTable() {
+  if (aiTableReady) return;
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS ai_coach_messages (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      user_id INT NOT NULL,
+      role ENUM('user', 'assistant') NOT NULL,
+      content MEDIUMTEXT NOT NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_ai_coach_user_created (user_id, created_at)
+    )
+  `);
+  aiTableReady = true;
+}
+
+function buildGeminiContents(history, message) {
+  const recent = Array.isArray(history) ? history.slice(-MAX_HISTORY_MESSAGES) : [];
+  const contents = [];
+
+  for (const item of recent) {
+    if (!item || typeof item.text !== "string" || !item.text.trim()) continue;
+    const role = item.role === "assistant" || item.role === "model" ? "model" : "user";
+    const text = item.text.trim();
+
+    if (contents.length === 0 && role === "model") continue;
+
+    const last = contents[contents.length - 1];
+    if (last && last.role === role) {
+      last.parts[0].text += `\n\n${text}`;
+    } else {
+      contents.push({ role, parts: [{ text }] });
+    }
+  }
+
+  const last = contents[contents.length - 1];
+  if (last && last.role === "user") {
+    last.parts[0].text += `\n\n${message}`;
+  } else {
+    contents.push({ role: "user", parts: [{ text: message }] });
+  }
+
+  return contents;
+}
+
+// Get saved AI Coach chat history for a user
+app.get("/ai-coach/history/:userId", async (req, res) => {
+  try {
+    const userId = Number(req.params.userId);
+    if (!Number.isInteger(userId) || userId <= 0) {
+      return res.status(400).json({ message: "Valid user ID is required." });
+    }
+
+    await ensureAIChatTable();
+    const [rows] = await db.execute(
+      "SELECT role, content AS text FROM ai_coach_messages WHERE user_id = ? ORDER BY created_at ASC, id ASC",
+      [userId]
+    );
+
+    res.json({ messages: rows });
+  } catch (error) {
+    console.error("Failed to load AI Coach history:", error.message);
+    res.status(500).json({ message: "Failed to load chat history." });
+  }
+});
+
+// Clear saved AI Coach chat history for a user
+app.delete("/ai-coach/history/:userId", async (req, res) => {
+  try {
+    const userId = Number(req.params.userId);
+    if (!Number.isInteger(userId) || userId <= 0) {
+      return res.status(400).json({ message: "Valid user ID is required." });
+    }
+
+    await ensureAIChatTable();
+    await db.execute("DELETE FROM ai_coach_messages WHERE user_id = ?", [userId]);
+
+    res.json({ message: "Chat history cleared." });
+  } catch (error) {
+    console.error("Failed to clear AI Coach history:", error.message);
+    res.status(500).json({ message: "Failed to clear chat history." });
+  }
+});
+
+// Gemini AI Coach API
+app.post("/ai-coach", async (req, res) => {
+  try {
+    const { message, history = [], userId } = req.body;
+    const trimmedMessage = typeof message === "string" ? message.trim() : "";
+
+    if (!trimmedMessage) {
+      return res.status(400).json({
+        message: "Please enter a question."
+      });
+    }
+
+    const response = await genAI.models.generateContent({
+      model: "gemini-3.5-flash-lite",
+      contents: buildGeminiContents(history, trimmedMessage),
+      config: {
+        systemInstruction: AI_SYSTEM_INSTRUCTION
+      }
+    });
+
+    const reply = response.text || "";
+    const parsedUserId = Number(userId);
+
+    if (Number.isInteger(parsedUserId) && parsedUserId > 0) {
+      try {
+        await ensureAIChatTable();
+        await db.execute(
+          "INSERT INTO ai_coach_messages (user_id, role, content) VALUES (?, 'user', ?), (?, 'assistant', ?)",
+          [parsedUserId, trimmedMessage, parsedUserId, reply]
+        );
+      } catch (dbError) {
+        console.error("AI Coach history save failed:", dbError.message);
+      }
+    }
+
+    res.json({ reply });
+  } catch (error) {
+    console.error("Gemini API error:", error);
+
+    res.status(500).json({
+      message: "AI Coach failed to respond."
+    });
+  }
+});
+
+app.listen(PORT, () => {
+  console.log(`Server running at http://localhost:${PORT}`);
+});
+
+// USER REGISTRATION API
+app.post("/register", async (req, res) => {
+  try {
+    const { full_name, email, password } = req.body;
+
+    if (!full_name || !email || !password) {
+      return res.status(400).json({
+        message: "All fields are required"
+      });
+    }
+
+    if (password.length < 8) {
+      return res.status(400).json({
+        message: "Password must be at least 8 characters"
+      });
+    }
+
+    const [existingUsers] = await db.execute(
+      "SELECT id FROM users WHERE email = ?",
+      [email.trim().toLowerCase()]
+    );
+
+    if (existingUsers.length > 0) {
+      return res.status(409).json({
+        message: "Email already registered"
+      });
+    }
+
+    const hashedPassword = await bcrypt.hash(password, 10);
+
+    await db.execute(
+      "INSERT INTO users (full_name, email, password) VALUES (?, ?, ?)",
+      [full_name.trim(), email.trim().toLowerCase(), hashedPassword]
+    );
+
+    res.status(201).json({
+      message: "Registration successful!"
+    });
+
+  } catch (error) {
+    console.error("Registration error:", error.message);
+
+    res.status(500).json({
+      message: "Registration failed"
+    });
+  }
+});
+
+// USER LOGIN API
+app.post("/login", async (req, res) => {
+  try {
+    const { email, password } = req.body;
+
+    if (!email || !password) {
+      return res.status(400).json({
+        message: "Email and password are required"
+      });
+    }
+
+    const [users] = await db.execute(
+      "SELECT * FROM users WHERE email = ?",
+      [email.trim().toLowerCase()]
+    );
+
+    if (users.length === 0) {
+      return res.status(401).json({
+        message: "Email or password is incorrect"
+      });
+    }
+
+    const user = users[0];
+
+    const passwordMatch = await bcrypt.compare(
+      password,
+      user.password
+    );
+
+    if (!passwordMatch) {
+      return res.status(401).json({
+        message: "Email or password is incorrect"
+      });
+    }
+
+    res.json({
+      message: "Login successful!",
+      user: {
+        id: user.id,
+        full_name: user.full_name,
+        email: user.email
+      }
+    });
+
+  } catch (error) {
+    console.error("Login error:", error.message);
+
+    res.status(500).json({
+      message: "Login failed"
+    });
+  }
+});
+
