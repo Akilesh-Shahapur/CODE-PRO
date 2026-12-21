@@ -1006,7 +1006,13 @@ function Workspace({ problem, userId, isSolved = false, onBack, onSolved }) {
         }),
       });
 
-      const result = await response.json();
+      const rawText = await response.text();
+      let result = {};
+      try {
+        result = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        throw new Error(`Server returned an invalid response (HTTP ${response.status}).`);
+      }
 
       if (!response.ok) {
         throw new Error(result.message || "Execution request failed");

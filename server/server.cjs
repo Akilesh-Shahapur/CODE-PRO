@@ -178,14 +178,181 @@ app.use(
   })
 );
 app.use(express.json({ limit: "2mb" }));
-// Judge0 language IDs
+// Code execution runner config (Godbolt primary, Judge0 & Wandbox fallbacks)
+const JUDGE0_API_URL = (process.env.JUDGE0_API_URL || "https://ce.judge0.com").replace(/\/+$/, "");
 const LANGUAGE_IDS = {
   python: 71,
   c: 50,
   cpp: 54
 };
+const GODBOLT_COMPILERS = {
+  python: "python312",
+  c: "cg132",
+  cpp: "g132"
+};
+const WANDBOX_COMPILERS = {
+  python: "cpython-3.12.16",
+  c: "gcc-13.2.0-c",
+  cpp: "gcc-13.2.0"
+};
 
-// Execute code using Judge0
+function stripAnsi(text) {
+  return String(text || "").replace(/\u001b\[[0-9;]*[a-zA-Z]/g, "");
+}
+
+function linesToText(lines) {
+  if (!Array.isArray(lines)) return "";
+  return stripAnsi(lines.map((line) => line?.text ?? "").join("\n"));
+}
+
+async function runWithGodbolt(code, language, stdin) {
+  const compiler = GODBOLT_COMPILERS[language];
+  const response = await fetch(
+    `https://godbolt.org/api/compiler/${compiler}/compile`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Accept": "application/json"
+      },
+      body: JSON.stringify({
+        source: code,
+        options: {
+          userArguments: "",
+          executeParameters: { args: "", stdin },
+          compilerOptions: { executorRequest: true },
+          filters: { execute: true }
+        }
+      }),
+      signal: AbortSignal.timeout(15000)
+    }
+  );
+
+  const raw = await response.text();
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    throw new Error(`Godbolt returned non-JSON response (HTTP ${response.status})`);
+  }
+
+  if (!response.ok) {
+    throw new Error(data?.message || `Godbolt failed with HTTP ${response.status}`);
+  }
+
+  const stdout = linesToText(data.stdout);
+  const stderr = linesToText(data.stderr);
+  const compileOutput = linesToText(data.buildResult?.stderr);
+
+  if (!data.didExecute) {
+    return {
+      stdout: "",
+      stderr: "",
+      compile_output: compileOutput || stderr || "Compilation failed.",
+      status: { id: 6, description: "Compilation Error" }
+    };
+  }
+
+  if (data.code === 0) {
+    return {
+      stdout,
+      stderr,
+      compile_output: "",
+      status: { id: 3, description: "Accepted" }
+    };
+  }
+
+  return {
+    stdout,
+    stderr: stderr || `Program exited with code ${data.code}`,
+    compile_output: "",
+    status: { id: 11, description: "Runtime Error" }
+  };
+}
+
+async function runWithJudge0(code, language, stdin) {
+  const response = await fetch(
+    `${JUDGE0_API_URL}/submissions?base64_encoded=false&wait=true`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        source_code: code,
+        language_id: LANGUAGE_IDS[language],
+        stdin
+      }),
+      signal: AbortSignal.timeout(8000)
+    }
+  );
+
+  const raw = await response.text();
+  let result;
+  try {
+    result = JSON.parse(raw);
+  } catch {
+    throw new Error(`Judge0 returned non-JSON response (HTTP ${response.status})`);
+  }
+
+  if (!response.ok) {
+    throw new Error(result?.message || `Judge0 failed with HTTP ${response.status}`);
+  }
+
+  return result;
+}
+
+async function runWithWandbox(code, language, stdin) {
+  const response = await fetch("https://wandbox.org/api/compile.json", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      compiler: WANDBOX_COMPILERS[language],
+      code,
+      stdin
+    }),
+    signal: AbortSignal.timeout(15000)
+  });
+
+  const raw = await response.text();
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    throw new Error(`Wandbox returned non-JSON response (HTTP ${response.status})`);
+  }
+
+  if (!response.ok) {
+    throw new Error(data?.message || `Wandbox failed with HTTP ${response.status}`);
+  }
+
+  const combinedErr = `${data.program_error || ""}\n${data.compiler_error || ""}`;
+  if (combinedErr.includes("OCI runtime error")) {
+    throw new Error("Wandbox runner is overloaded");
+  }
+
+  const exitOk = String(data.status) === "0";
+  const hasCompileError = Boolean(data.compiler_error) && !exitOk;
+  const status = hasCompileError
+    ? { id: 6, description: "Compilation Error" }
+    : exitOk
+      ? { id: 3, description: "Accepted" }
+      : {
+          id: 11,
+          description: data.signal ? `Runtime Error (${data.signal})` : "Runtime Error"
+        };
+
+  return {
+    stdout: data.program_output || "",
+    stderr: data.program_error || "",
+    compile_output: data.compiler_error || "",
+    status
+  };
+}
+
+// Execute code (tries Godbolt first, falls back to Judge0 then Wandbox)
 app.post("/run", async (req, res) => {
   try {
     const { code, language, stdin = "" } = req.body;
@@ -196,25 +363,26 @@ app.post("/run", async (req, res) => {
       });
     }
 
-    const response = await fetch(
-      "https://ce.judge0.com/submissions?base64_encoded=false&wait=true",
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          source_code: code,
-          language_id: LANGUAGE_IDS[language],
-          stdin
-        })
+    const runners = [
+      { name: "Godbolt", fn: runWithGodbolt },
+      { name: "Judge0", fn: runWithJudge0 },
+      { name: "Wandbox", fn: runWithWandbox }
+    ];
+
+    let result = null;
+    let lastError = null;
+    for (const runner of runners) {
+      try {
+        result = await runner.fn(code, language, stdin);
+        break;
+      } catch (err) {
+        lastError = err;
+        console.warn(`${runner.name} unavailable:`, err.message);
       }
-    );
+    }
 
-    const result = await response.json();
-
-    if (!response.ok) {
-      return res.status(response.status).json(result);
+    if (!result) {
+      throw lastError || new Error("All code execution runners failed");
     }
 
     // Save Accepted submission when output matches expected_output
@@ -239,10 +407,10 @@ app.post("/run", async (req, res) => {
     res.json(result);
 
   } catch (error) {
-    console.error("Code execution error:", error);
+    console.error("Code execution error:", error.message || error);
 
-    res.status(500).json({
-      message: "Code execution failed"
+    res.status(502).json({
+      message: "Code execution service is temporarily unavailable. Please try again."
     });
   }
 });
@@ -779,7 +947,11 @@ app.use((err, req, res, next) => {
   res.status(500).json({ message: "Internal server error" });
 });
 
-app.listen(PORT, "0.0.0.0", () => {
+app.listen(PORT, "0.0.0.0", (err) => {
+  if (err) {
+    console.error(`Failed to start server on port ${PORT}:`, err.message);
+    process.exit(1);
+  }
   console.log(`Server running on port ${PORT}`);
 });
 
