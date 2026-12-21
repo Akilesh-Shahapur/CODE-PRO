@@ -1,6 +1,23 @@
 
 import { useState } from "react";
 import { Form, Button } from "react-bootstrap";
+import { API_BASE } from "./config";
+
+function EyeIcon({ visible }) {
+  return visible ? (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M17.94 17.94A10.94 10.94 0 0 1 12 20c-7 0-11-8-11-8a21.77 21.77 0 0 1 5.06-5.94" />
+      <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a21.8 21.8 0 0 1-2.16 3.19" />
+      <path d="M14.12 14.12a3 3 0 1 1-4.24-4.24" />
+      <line x1="1" y1="1" x2="23" y2="23" />
+    </svg>
+  ) : (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+      <circle cx="12" cy="12" r="3" />
+    </svg>
+  );
+}
 
 function AuthPage({ onForgotPassword, onLogin })  {
   const [isSignUp, setIsSignUp] = useState(false);
@@ -8,6 +25,9 @@ function AuthPage({ onForgotPassword, onLogin })  {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
+  const [showLoginPassword, setShowLoginPassword] = useState(false);
+  const [showRegisterPassword, setShowRegisterPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [loading, setLoading] = useState(false);
 
   
@@ -17,7 +37,7 @@ const handleLogin = async (e) => {
   setLoading(true);
 
   try {
-    const response = await fetch("http://localhost:5001/login", {
+    const response = await fetch(`${API_BASE}/login`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -42,7 +62,7 @@ const handleLogin = async (e) => {
 
 onLogin(data.user);
 
-  } catch (error) {
+  } catch {
     alert("Unable to connect to the server.");
   } finally {
     setLoading(false);
@@ -66,7 +86,7 @@ onLogin(data.user);
   setLoading(true);
 
   try {
-    const response = await fetch("http://localhost:5001/register", {
+    const response = await fetch(`${API_BASE}/register`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -119,14 +139,23 @@ onLogin(data.user);
 />
             </Form.Group>
 
-            <Form.Group className="input-row">
-             <Form.Control
-  type="password"
-  placeholder="Password"
-  value={password}
-  onChange={(e) => setPassword(e.target.value)}
-  required
-/>
+            <Form.Group className="input-row password-field">
+              <Form.Control
+                type={showLoginPassword ? "text" : "password"}
+                placeholder="Password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                required
+              />
+              <button
+                type="button"
+                className="password-toggle"
+                onClick={() => setShowLoginPassword((prev) => !prev)}
+                aria-label={showLoginPassword ? "Hide password" : "Show password"}
+                title={showLoginPassword ? "Hide password" : "Show password"}
+              >
+                <EyeIcon visible={showLoginPassword} />
+              </button>
             </Form.Group>
 
            <div className="forgot">
@@ -172,24 +201,42 @@ onLogin(data.user);
 />
             </Form.Group>
 
-            <Form.Group className="input-row">
+            <Form.Group className="input-row password-field">
               <Form.Control
-  type="password"
-  placeholder="Password"
-  value={password}
-  onChange={(e) => setPassword(e.target.value)}
-  required
-/>
+                type={showRegisterPassword ? "text" : "password"}
+                placeholder="Password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                required
+              />
+              <button
+                type="button"
+                className="password-toggle"
+                onClick={() => setShowRegisterPassword((prev) => !prev)}
+                aria-label={showRegisterPassword ? "Hide password" : "Show password"}
+                title={showRegisterPassword ? "Hide password" : "Show password"}
+              >
+                <EyeIcon visible={showRegisterPassword} />
+              </button>
             </Form.Group>
-            <Form.Group className="input-row">
- <Form.Control
-  type="password"
-  placeholder="Confirm Password"
-  value={confirmPassword}
-  onChange={(e) => setConfirmPassword(e.target.value)}
-  required
-/>
-</Form.Group>
+            <Form.Group className="input-row password-field">
+              <Form.Control
+                type={showConfirmPassword ? "text" : "password"}
+                placeholder="Confirm Password"
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                required
+              />
+              <button
+                type="button"
+                className="password-toggle"
+                onClick={() => setShowConfirmPassword((prev) => !prev)}
+                aria-label={showConfirmPassword ? "Hide confirm password" : "Show confirm password"}
+                title={showConfirmPassword ? "Hide password" : "Show password"}
+              >
+                <EyeIcon visible={showConfirmPassword} />
+              </button>
+            </Form.Group>
 
             <Button type="submit" className="gold-button" disabled={loading}>
               {loading ? "Registering..." : "Register"}
@@ -316,6 +363,34 @@ onLogin(data.user);
 
         .input-row {
           margin-bottom: 16px;
+        }
+
+        .password-field {
+          position: relative;
+        }
+
+        .password-field .form-control {
+          padding-right: 34px;
+        }
+
+        .password-toggle {
+          position: absolute;
+          right: 4px;
+          top: 50%;
+          transform: translateY(-50%);
+          background: transparent;
+          border: none;
+          color: #a89552;
+          cursor: pointer;
+          padding: 4px;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          transition: color 0.2s ease;
+        }
+
+        .password-toggle:hover {
+          color: #ffd700;
         }
 
         .input-row .form-control,

@@ -2,7 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import Editor from "@monaco-editor/react";
 import "./Workspace.css";
-
+import { API_BASE } from "./config";
 function codeStorageKey(userId, problemId, lang) {
   return `codepro_code_${userId || "guest"}_${problemId}_${lang}`;
 }
@@ -687,14 +687,6 @@ const questionDetails = {
   },
 
   // SEARCHING - HARD
-  "Median of Two Sorted Arrays": {
-    description: "Given two sorted arrays, find the median of the combined sorted data. The expected solution should run in O(log(m+n)) time.",
-    input: "nums1 = [1, 3], nums2 = [2]",
-    output: "2.0",
-    explanation: "The combined sorted array is [1, 2, 3], whose middle value is 2."
-
-  },
-
   "Kth Element of Two Sorted Arrays": {
     description: "Given two sorted arrays and an integer k, find the kth smallest element in their combined sorted order.",
     input: "nums1 = [2, 3, 6, 7, 9], nums2 = [1, 4, 8, 10], k = 5",
@@ -919,7 +911,7 @@ function Workspace({ problem, userId, isSolved = false, onBack, onSolved }) {
     if (!userId || !problemId) return;
     let active = true;
 
-    fetch(`http://localhost:5001/submission/${userId}/${problemId}`)
+    fetch(`${API_BASE}/submission/${userId}/${problemId}`)
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (!active || !data?.byLanguage) return;
@@ -1000,7 +992,7 @@ function Workspace({ problem, userId, isSolved = false, onBack, onSolved }) {
     setOutput("Running your code...");
 
     try {
-      const response = await fetch("http://localhost:5001/run", {
+      const response = await fetch(`${API_BASE}/run`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",

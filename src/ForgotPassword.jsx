@@ -1,5 +1,6 @@
 
 import { useState } from "react";
+import { API_BASE } from "./config";
 
 function ForgotPassword({ onBack }) {
   const [email, setEmail] = useState("");
@@ -8,7 +9,7 @@ function ForgotPassword({ onBack }) {
   e.preventDefault();
 
   try {
-    const response = await fetch("http://localhost:5000/send-otp", {
+    const response = await fetch(`${API_BASE}/send-otp`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -24,7 +25,7 @@ function ForgotPassword({ onBack }) {
     }
 
     alert("OTP sent successfully! Check your Gmail.");
-  } catch (error) {
+  } catch {
     alert("Unable to connect to the server.");
   }
 };

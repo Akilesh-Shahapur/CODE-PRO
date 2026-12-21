@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import Navigation from "./Navigation";
-
-const API_BASE = "http://localhost:5001";
+import { API_BASE } from "./config";
 
 function loadSavedMessages(storageKey) {
   try {

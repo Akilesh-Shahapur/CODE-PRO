@@ -1,21 +1,23 @@
 
+const path = require("path");
 const express = require("express");
 const { GoogleGenAI } = require("@google/genai");
 const cors = require("cors");
 const nodemailer = require("nodemailer");
 const bcrypt = require("bcryptjs");
-require("dotenv").config({ path: "../.env" });
+require("dotenv").config({ path: path.resolve(__dirname, "../.env") });
 const db = require("./db.cjs");
 const app = express();
-const genAI = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY
-});
+const genAI = process.env.GEMINI_API_KEY
+  ? new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY })
+  : null;
 
 db.getConnection()
   .then((connection) => {
     console.log("MySQL connected successfully!");
     connection.release();
     return Promise.all([
+      ensureUsersTable(),
       ensureAIChatTable(),
       ensureSubmissionsTable(),
       ensureUserActivityTable()
@@ -24,6 +26,22 @@ db.getConnection()
   .catch((error) => {
     console.log("MySQL connection failed:", error.message);
   });
+
+let usersTableReady = false;
+
+async function ensureUsersTable() {
+  if (usersTableReady) return;
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS users (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      full_name VARCHAR(150) NOT NULL,
+      email VARCHAR(255) NOT NULL UNIQUE,
+      password VARCHAR(255) NOT NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  usersTableReady = true;
+}
 
 let userActivityTableReady = false;
 
@@ -139,8 +157,27 @@ async function saveAcceptedSubmission({ userId, problemId, language = "python", 
   return true;
 }
 
-app.use(cors());
-app.use(express.json());
+const allowedOrigins = (process.env.CORS_ORIGIN || process.env.FRONTEND_URL || "")
+  .split(",")
+  .map((origin) => origin.trim().replace(/\/+$/, ""))
+  .filter(Boolean);
+
+app.use(
+  cors({
+    origin(origin, callback) {
+      // Allow non-browser requests (curl, health checks) and all origins when not restricted
+      if (!origin || allowedOrigins.length === 0) {
+        return callback(null, true);
+      }
+      const normalized = origin.replace(/\/+$/, "");
+      if (allowedOrigins.includes(normalized)) {
+        return callback(null, true);
+      }
+      return callback(new Error("Origin not allowed by CORS"));
+    }
+  })
+);
+app.use(express.json({ limit: "2mb" }));
 // Judge0 language IDs
 const LANGUAGE_IDS = {
   python: 71,
@@ -368,28 +405,74 @@ app.get("/topics", async (req, res) => {
   }
 });
 
-const transporter = nodemailer.createTransport({
-  service: "gmail",
-  auth: {
-    user: process.env.EMAIL_USER,
-    pass: process.env.EMAIL_PASS,
-  },
-});
+const emailConfigured = Boolean(process.env.EMAIL_USER && process.env.EMAIL_PASS);
+const transporter = emailConfigured
+  ? nodemailer.createTransport({
+      service: "gmail",
+      auth: {
+        user: process.env.EMAIL_USER,
+        pass: process.env.EMAIL_PASS,
+      },
+    })
+  : null;
 
 app.get("/", (req, res) => {
   res.send("Code pro backend is running!");
 });
 
-transporter.verify((error) => {
-  if (error) {
-    console.log("Gmail connection failed:", error.message);
-  } else {
-    console.log("Gmail connected successfully!");
+app.get("/health", async (req, res) => {
+  try {
+    await db.query("SELECT 1");
+    res.json({ status: "ok", database: "connected" });
+  } catch (error) {
+    res.status(503).json({ status: "degraded", database: "disconnected", message: error.message });
   }
 });
 
-// Store successfully verified emails temporarily
+if (transporter) {
+  transporter.verify((error) => {
+    if (error) {
+      console.log("Gmail connection failed:", error.message);
+    } else {
+      console.log("Gmail connected successfully!");
+    }
+  });
+}
+
+// Store OTPs and successfully verified emails temporarily
+const otpStore = new Map();
 const verifiedEmails = new Map();
+
+// Send OTP API
+app.post("/send-otp", async (req, res) => {
+  try {
+    const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+    if (!email) {
+      return res.status(400).json({ message: "Email is required" });
+    }
+    if (!transporter) {
+      return res.status(503).json({ message: "Email service is not configured on the server" });
+    }
+
+    const otp = String(Math.floor(100000 + Math.random() * 900000));
+    otpStore.set(email, {
+      otp,
+      expiresAt: Date.now() + 10 * 60 * 1000
+    });
+
+    await transporter.sendMail({
+      from: process.env.EMAIL_USER,
+      to: email,
+      subject: "Code pro Password Reset OTP",
+      text: `Your OTP is ${otp}. It expires in 10 minutes.`
+    });
+
+    res.json({ message: "OTP sent successfully!" });
+  } catch (error) {
+    console.error("Send OTP error:", error.message);
+    res.status(500).json({ message: "Failed to send OTP" });
+  }
+});
 
 // Verify OTP API
 app.post("/verify-otp", (req, res) => {
@@ -437,7 +520,7 @@ app.post("/verify-otp", (req, res) => {
 });
 
 
-const PORT = 5001;
+const PORT = process.env.PORT || 5001;
 const MAX_HISTORY_MESSAGES = 40;
 const AI_SYSTEM_INSTRUCTION = `You are CODE PRO AI, a concise DSA coding assistant.
 - Remember and use earlier messages in this conversation.
@@ -541,6 +624,12 @@ app.post("/ai-coach", async (req, res) => {
       });
     }
 
+    if (!genAI) {
+      return res.status(503).json({
+        message: "AI Coach is not configured on the server."
+      });
+    }
+
     const response = await genAI.models.generateContent({
       model: "gemini-3.5-flash-lite",
       contents: buildGeminiContents(history, trimmedMessage),
@@ -574,13 +663,10 @@ app.post("/ai-coach", async (req, res) => {
   }
 });
 
-app.listen(PORT, () => {
-  console.log(`Server running at http://localhost:${PORT}`);
-});
-
 // USER REGISTRATION API
 app.post("/register", async (req, res) => {
   try {
+    await ensureUsersTable();
     const { full_name, email, password } = req.body;
 
     if (!full_name || !email || !password) {
@@ -629,6 +715,7 @@ app.post("/register", async (req, res) => {
 // USER LOGIN API
 app.post("/login", async (req, res) => {
   try {
+    await ensureUsersTable();
     const { email, password } = req.body;
 
     if (!email || !password) {
@@ -677,5 +764,22 @@ app.post("/login", async (req, res) => {
       message: "Login failed"
     });
   }
+});
+
+// JSON error handler (e.g. CORS / malformed JSON body)
+app.use((err, req, res, next) => {
+  if (err?.message === "Origin not allowed by CORS") {
+    return res.status(403).json({ message: err.message });
+  }
+  if (err?.type === "entity.parse.failed") {
+    return res.status(400).json({ message: "Invalid JSON payload" });
+  }
+  console.error("Unhandled server error:", err?.message || err);
+  if (res.headersSent) return next(err);
+  res.status(500).json({ message: "Internal server error" });
+});
+
+app.listen(PORT, "0.0.0.0", () => {
+  console.log(`Server running on port ${PORT}`);
 });
 

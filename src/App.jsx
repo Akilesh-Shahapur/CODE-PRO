@@ -8,6 +8,7 @@ import Workspace from "./Workspace";
 import ProfilePage from "./ProfilePage";
 import AICoach from "./AICoach";
 import { sampleProblems } from "./problemsData";
+import { API_BASE } from "./config";
 
 const USER_STORAGE_KEY = "codepro_user";
 const PAGE_STORAGE_KEY = "codepro_page";
@@ -129,7 +130,7 @@ function App() {
     if (!currentUser?.id) return;
     const today = getTodayKey();
 
-    fetch("http://localhost:5001/activity", {
+    fetch(`${API_BASE}/activity`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ user_id: currentUser.id, date: today })
@@ -143,7 +144,7 @@ function App() {
     if (!currentUser?.id) return;
     let active = true;
 
-    fetch(`http://localhost:5001/solved/${currentUser.id}`)
+    fetch(`${API_BASE}/solved/${currentUser.id}`)
       .then((res) => (res.ok ? res.json() : []))
       .then((solved) => {
         if (active && Array.isArray(solved)) {
@@ -155,7 +156,7 @@ function App() {
         console.error("Error loading solved problems:", error);
       });
 
-    fetch(`http://localhost:5001/solved-activity/${currentUser.id}`)
+    fetch(`${API_BASE}/solved-activity/${currentUser.id}`)
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (!active || !data) return;
@@ -217,7 +218,7 @@ function App() {
     }
 
     if (currentUser?.id) {
-      fetch("http://localhost:5001/solved", {
+      fetch(`${API_BASE}/solved`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
